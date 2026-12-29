@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Project Graveyard</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#0f1120;color:#eee;font:16px/1.4 system-ui,sans-serif;padding:16px}
+  main{max-width:1000px;margin:auto;display:grid;gap:24px;grid-template-columns:minmax(0,1fr)}
+  @media(min-width:800px){main{grid-template-columns:320px minmax(0,1fr);align-items:start}}
+  h1{margin:0 0 4px;font-size:28px}
+  p{margin:0 0 12px;color:#a9abc4}
+  label{display:block;margin:12px 0 4px;font-size:14px;color:#c3c5dc}
+  input,select{width:100%;font:inherit;padding:10px;border-radius:8px;border:1px solid #3d4060;background:#1a1d33;color:#fff}
+  button{width:100%;margin-top:12px;padding:13px;font:inherit;font-weight:700;border:0;border-radius:8px;background:#b8f26b;color:#111;cursor:pointer}
+  button.alt{background:#2a2e4d;color:#eee}
+  button:disabled{opacity:.5;cursor:default}
+  #status{margin:12px 0 0;min-height:1.4em;color:#ffd27a;overflow-wrap:anywhere}
+  canvas{display:block;width:100%;max-width:640px;height:auto;margin:auto;border-radius:10px;box-shadow:0 8px 30px #0008}
+  details{margin-top:16px;color:#c3c5dc}
+  li{margin:6px 0;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <form id="f" autocomplete="off">
+      <h1>Project Graveyard</h1>
+      <p>Pay your respects to the repos you swore you'd finish.</p>
+      <label for="user">GitHub username</label>
+      <input id="user" maxlength="39" placeholder="username" autocapitalize="none" autocorrect="off" spellcheck="false">
+      <label for="age">Declared dead after no pushes for</label>
+      <select id="age">
+        <option value="6">6 months</option>
+        <option value="12" selected>1 year</option>
+        <option value="24">2 years</option>
+        <option value="48">4 years</option>
+      </select>
+      <button id="dig">Dig up my repos</button>
+      <button type="button" id="demo" class="alt">Visit the demo cemetery</button>
+      <button type="button" id="dl">Download PNG</button>
+    </form>
+    <div id="status" role="status" aria-live="polite"></div>
+    <p style="font-size:13px;margin-top:8px">Public repos only, forks ignored. Your browser asks GitHub directly. The demo works offline.</p>
+  </div>
+  <div>
+    <canvas id="c" role="img" aria-label="Cemetery preview"></canvas>
+    <details><summary>Burial register (all graves)</summary><ul id="register"></ul></details>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const W = 1080, MAX_STONES = 12, MAX_PAGES = 3, DAY = 864e5;
+const SERIF = 'Georgia, "Times New Roman", serif';
+
+/* ---------- causes of death (templates, chosen by repo metadata) ---------- */
+function hash(s) {
+  let h = 2166136261;
+  for (const ch of s) h = Math.imul(h ^ ch.codePointAt(0), 16777619);
+  return h >>> 0;
+}
+const BY_LANGUAGE = {
+  JavaScript: ['Crushed by its own node_modules', 'A new framework came out'],
+  TypeScript: ['Lost a fight with a generic type', 'Died typing "any" one last time'],
+  Python: ['Virtual environment never found again', 'Indentation-related injuries'],
+  Rust: ['Still negotiating with the borrow checker'],
+  Go: ['if err != nil { return }'],
+  Java: ['Buried under its own AbstractFactoryFactory'],
+  HTML: ['The div never did get centered'],
+  CSS: ['Added !important one time too many'],
+  Shell: ['Ran rm in the wrong folder, emotionally'],
+  C: ['Segmentation fault. No witnesses'],
+  'C++': ['Never finished compiling'],
+  Ruby: ['Went off the Rails'],
+  PHP: ['Missing semicolon, missing will to live'],
+  Swift: ['Xcode update. Nobody survived'],
+  Kotlin: ['Gradle sync is still running'],
+  'Jupyter Notebook': ['Cells run out of order until madness']
+};
+function causeOfDeath(r) {
+  const age = (r.pushed - r.born) / DAY;
+  const pool = [];
+  if (r.archived) pool.push('Formally archived. It was a lovely service', 'Put down humanely with the Archive button');
+  if (!r.size) pool.push('Stillborn: git init, then lunch', 'Never received a single byte of love');
+  if (/(^|[-_.])(v2|new|next|rewrite)($|[-_.])/i.test(r.name)) pool.push('The rewrite needed a rewrite', 'Version two was going to fix everything');
+  if (/(^|[-_.])(test|demo|tmp|temp)($|[-_.])/i.test(r.name)) pool.push('Was only a test. It knew too much');
+  if (/todo/i.test(r.name)) pool.push('"Finish this app" was never checked off');
+  if (/(bot|ai|gpt)($|[-_.])/i.test(r.name)) pool.push('Replaced by a smarter bot');
+  if (r.issues > 0) pool.push('Overrun by ' + r.issues + ' unanswered issue' + (r.issues > 1 ? 's' : ''));
+  if (r.stars >= 10) pool.push(r.stars + ' stargazers watched and did nothing');
+  if (pool.length === 0) {
+    if (age < 2) pool.push('Weekend ended', 'Born and abandoned on the same day');
+    if (!r.description) pool.push('Nobody, including its author, knew what it did');
+    if (!r.stars) pool.push('Died waiting for its first star', 'Loneliness');
+    pool.push(...(BY_LANGUAGE[r.language] || []));
+    pool.push('A shinier side project appeared', '"I\'ll finish it this weekend"', 'Scope creep');
+  }
+  return pool[hash(r.name) % pool.length];
+}
+
+/* ---------- repo data ---------- */
+function toRepo(j) {
+  const born = Date.parse(j.created_at);
+  return {
+    name: String(j.name), description: j.description, language: j.language,
+    stars: j.stargazers_count || 0, issues: j.open_issues_count || 0, size: j.size || 0,
+    archived: !!j.archived, fork: !!j.fork, born, pushed: Date.parse(j.pushed_at || j.created_at)
+  };
+}
+function demoRepos() {
+  const ago = days => new Date(Date.now() - days * DAY).toISOString();
+  return [
+    ['todo-app-final-FINAL', 'JavaScript', 2100, 1900, 0, 0, 40, 'The last todo app'],
+    ['my-own-framework', 'TypeScript', 1800, 1500, 3, 14, 900, 'React, but mine'],
+    ['learn-rust', 'Rust', 900, 899, 0, 0, 2, ''],
+    ['dotfiles-v2', 'Shell', 1500, 800, 1, 0, 12, ''],
+    ['startup-idea', null, 700, 700, 0, 0, 0, 'Stealth'],
+    ['habit-tracker', 'Python', 1200, 1100, 2, 1, 80, 'Track habits daily'],
+    ['ai-girlfriend-bot', 'Python', 1000, 950, 12, 4, 55, ''],
+    ['portfolio-site', 'HTML', 1300, 1290, 0, 0, 7, 'Coming soon']
+  ].map(([name, language, born, pushed, stars, issues, size, description]) => toRepo({
+    name, language, description, size, stargazers_count: stars, open_issues_count: issues,
+    created_at: ago(born), pushed_at: ago(pushed)
+  }));
+}
+
+async function fetchRepos(user, signal) {
+  const all = [];
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    let res;
+    try {
+      // Oldest pushes first, so a truncated result still holds the longest-dead.
+      res = await fetch(`https://api.github.com/users/${encodeURIComponent(user)}/repos?type=owner&sort=pushed&direction=asc&per_page=100&page=${page}`,
+        {signal, headers: {Accept: 'application/vnd.github+json'}});
+    } catch (e) {
+      if (e.name === 'AbortError') throw e;
+      throw new Error('Could not reach GitHub. Check your connection, or visit the demo cemetery.');
+    }
+    if (res.status === 404) throw new Error(`No GitHub user called "${user}".`);
+    if (res.status === 403 || res.status === 429) {
+      const reset = Number(res.headers.get('x-ratelimit-reset'));
+      const retry = Number(res.headers.get('retry-after'));
+      const at = retry ? Date.now() + retry * 1000 : reset * 1000;
+      const mins = at > Date.now() ? Math.ceil((at - Date.now()) / 60000) : 0;
+      throw new Error('GitHub rate limit reached (60 requests an hour without login). Try again ' +
+        (mins ? `in about ${mins} min` : 'later') + ', or visit the demo cemetery.');
+    }
+    if (!res.ok) throw new Error(`GitHub answered with error ${res.status}. Try again shortly.`);
+    const batch = await res.json().catch(() => null);
+    if (!Array.isArray(batch)) throw new Error('GitHub sent an unreadable answer. Try again shortly.');
+    all.push(...batch.map(toRepo));
+    if (batch.length < 100) return {repos: all, truncated: false};
+  }
+  return {repos: all, truncated: true};
+}
+
+function abandoned(repos, months) {
+  const cutoff = new Date();
+  cutoff.setMonth(cutoff.getMonth() - months);
+  return repos.filter(r => !r.fork && r.pushed < cutoff.getTime())
+    .sort((a, b) => b.stars - a.stars || a.pushed - b.pushed);
+}
+
+/* ---------- drawing ---------- */
+function wrap(ctx, text, width, maxLines) {
+  const out = [];
+  let line = '';
+  for (const word of String(text).split(/\s+/).filter(Boolean)) {
+    const tryLine = line ? line + ' ' + word : word;
+    if (ctx.measureText(tryLine).width <= width) { line = tryLine; continue; }
+    if (line) out.push(line);
+    line = '';
+    for (const ch of word) {
+      if (line && ctx.measureText(line + ch).width > width) { out.push(line); line = ''; }
+      line += ch;
+    }
+  }
+  if (line) out.push(line);
+  if (out.length > maxLines) {
+    out.length = maxLines;
+    const last = Array.from(out[maxLines - 1]);
+    while (last.length && ctx.measureText(last.join('') + '…').width > width) last.pop();
+    out[maxLines - 1] = last.join('') + '…';
+  }
+  return out;
+}
+function text(ctx, str, x, y, size, {width = 960, lines = 1, color = '#fff', style = '', gap = 1.25} = {}) {
+  ctx.font = `${style} ${size}px ${SERIF}`;
+  ctx.fillStyle = color;
+  ctx.textAlign = 'center';
+  for (const l of wrap(ctx, str, width, lines)) { ctx.fillText(l, x, y); y += size * gap; }
+  return y;
+}
+function stonePath(ctx, x, y, w, h, shape) {
+  ctx.beginPath();
+  ctx.moveTo(x, y + h);
+  if (shape === 0) {                     // round top
+    ctx.lineTo(x, y + w / 3);
+    ctx.bezierCurveTo(x, y - w / 9, x + w, y - w / 9, x + w, y + w / 3);
+  } else if (shape === 1) {              // notched shoulders
+    ctx.lineTo(x, y + 60); ctx.quadraticCurveTo(x + 50, y + 60, x + 50, y + 24);
+    ctx.quadraticCurveTo(x + w / 2, y - 24, x + w - 50, y + 24);
+    ctx.quadraticCurveTo(x + w - 50, y + 60, x + w, y + 60);
+  } else {                               // gable
+    ctx.lineTo(x, y + 60); ctx.lineTo(x + w / 2, y); ctx.lineTo(x + w, y + 60);
+  }
+  ctx.lineTo(x + w, y + h);
+  ctx.closePath();
+}
+
+let scene = {title: '', sub: '', graves: [], empty: ''};
+
+function draw() {
+  const {title, sub, graves, empty} = scene;
+  const shown = graves.slice(0, MAX_STONES);
+  const rows = Math.ceil(shown.length / 2);
+  const TOP = 300, CELL = 500;
+  const c = $('c');
+  c.width = W;
+  c.height = TOP + (rows ? rows * CELL : 500) + 130;
+  const ctx = c.getContext('2d');
+
+  const sky = ctx.createLinearGradient(0, 0, 0, c.height);
+  sky.addColorStop(0, '#171a38'); sky.addColorStop(1, '#10261f');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, c.height);
+  for (let i = 0; i < 90; i++) {         // stars
+    const h = hash('star' + i);
+    ctx.fillStyle = '#ffffff' + (i % 3 ? '55' : 'aa');
+    ctx.fillRect(h % W, (h >>> 11) % TOP, 3, 3);
+  }
+  ctx.fillStyle = '#f4efc8'; ctx.beginPath(); ctx.arc(990, 82, 44, 0, 7); ctx.fill();
+  ctx.fillStyle = '#1a1d3b'; ctx.beginPath(); ctx.arc(970, 68, 38, 0, 7); ctx.fill();
+
+  text(ctx, 'PROJECT GRAVEYARD', W / 2, 130, 66, {style: 'bold'});
+  text(ctx, title, W / 2, 196, 36, {color: '#b8f26b'});
+  text(ctx, sub, W / 2, 246, 28, {color: '#b9bbd6', style: 'italic'});
+
+  if (!shown.length) {
+    stonePath(ctx, 300, TOP + 30, 480, 400, 0);
+    ctx.fillStyle = '#9ea3b5'; ctx.fill();
+    text(ctx, 'VACANT', W / 2, TOP + 180, 64, {color: '#232638', style: 'bold'});
+    text(ctx, empty, W / 2, TOP + 260, 32, {width: 400, lines: 4, color: '#232638'});
+  }
+
+  shown.forEach((r, i) => {
+    const h = hash(r.name);
+    const lone = i === shown.length - 1 && shown.length % 2;
+    const cx = lone ? W / 2 : i % 2 ? 790 : 290;
+    const y = TOP + Math.floor(i / 2) * CELL;
+    ctx.save();
+    ctx.translate(cx, y + 440);
+    ctx.rotate(((h % 7) - 3) * 0.006);
+    ctx.translate(-cx, -(y + 440));
+    stonePath(ctx, cx - 220, y, 440, 440, (h >>> 8) % 3);
+    const stone = ctx.createLinearGradient(cx - 220, y, cx + 220, y + 440);
+    stone.addColorStop(0, '#c3c7d4'); stone.addColorStop(1, '#858a9e');
+    ctx.fillStyle = stone; ctx.fill();
+    ctx.strokeStyle = '#5d6176'; ctx.lineWidth = 6; ctx.stroke();
+    const ink = '#1d2032', opt = {width: 380, color: ink};
+    text(ctx, 'R.I.P.', cx, y + 82, 34, {...opt, style: 'bold'});
+    text(ctx, r.name, cx, y + 140, 36, {...opt, lines: 2, style: 'bold'});
+    const born = new Date(r.born).getUTCFullYear(), died = new Date(r.pushed).getUTCFullYear();
+    text(ctx, `${born} – ${died}`, cx, y + 232, 28, opt);
+    text(ctx, 'CAUSE OF DEATH', cx, y + 278, 18, {...opt, color: '#41455c', style: 'bold'});
+    text(ctx, causeOfDeath(r), cx, y + 314, 28, {...opt, lines: 3, style: 'italic'});
+    text(ctx, `${r.language || 'Unknown tongue'} · ★ ${r.stars}`, cx, y + 405, 22, opt);
+    ctx.restore();
+    ctx.fillStyle = '#1f4a32';           // mound
+    ctx.beginPath(); ctx.ellipse(cx, y + 448, 250, 26, 0, 0, 7); ctx.fill();
+  });
+
+  const more = graves.length - shown.length;
+  if (more) text(ctx, `+ ${more} more in unmarked graves`, W / 2, c.height - 85, 30, {color: '#b9bbd6'});
+  text(ctx, 'Gone, but still on GitHub.', W / 2, c.height - 38, 26, {color: '#8f93b3', style: 'italic'});
+  c.setAttribute('aria-label', `${title}. ${graves.length ? graves.length + ' graves.' : empty}`);
+}
+
+function show(next) {
+  scene = next;
+  draw();
+  $('register').replaceChildren(...next.graves.map(r => {
+    const li = document.createElement('li');
+    li.textContent = `${r.name}: ${causeOfDeath(r)}`;
+    return li;
+  }));
+  $('dl').disabled = false;
+}
+function cemetery(who, repos, months) {
+  const graves = abandoned(repos, months);
+  const own = repos.filter(r => !r.fork).length;
+  return {
+    who, repos, graves,
+    title: who ? `Here lie the side projects of @${who}` : 'The demo cemetery',
+    sub: `${graves.length} abandoned of ${own} original repo${own === 1 ? '' : 's'}`,
+    empty: !repos.length ? 'No public repos here.' : !own ? 'Only forks here. Nothing to bury.' : 'Everything is still breathing. Suspicious.'
+  };
+}
+
+/* ---------- controls ---------- */
+let request = null;
+function cancel() {
+  if (request) request.abort();
+  request = null;
+  $('dig').disabled = false;
+}
+const months = () => Number($('age').value);
+function showDemo() {
+  cancel();
+  $('status').textContent = '';
+  show(cemetery('', demoRepos(), months()));
+}
+async function dig(e) {
+  e.preventDefault();
+  cancel();
+  const user = $('user').value.trim().replace(/^@/, '');
+  if (!/^[a-z\d](?:[a-z\d_-]{0,38})$/i.test(user)) {
+    $('status').textContent = 'Enter a GitHub username (letters, numbers and hyphens).';
+    return;
+  }
+  const mine = request = new AbortController();
+  $('dig').disabled = $('dl').disabled = true;
+  $('status').textContent = 'Digging…';
+  try {
+    const {repos, truncated} = await fetchRepos(user, mine.signal);
+    if (mine !== request) return;
+    show(cemetery(user, repos, months()));
+    $('status').textContent = truncated ? `Big graveyard: only the ${repos.length} least recently pushed repos were checked.` : '';
+  } catch (err) {
+    if (mine !== request) return;
+    $('status').textContent = err.message;
+    $('dl').disabled = false;           // previous cemetery is still on screen
+  }
+  $('dig').disabled = false;
+}
+
+$('f').addEventListener('submit', dig);
+$('demo').addEventListener('click', showDemo);
+$('age').addEventListener('change', () => {
+  cancel();
+  $('dl').disabled = false;
+  $('status').textContent = '';
+  show(cemetery(scene.who, scene.repos, months()));
+});
+$('dl').addEventListener('click', () => {
+  const name = scene.who ? `project-graveyard-${scene.who}.png` : 'project-graveyard.png';
+  $('c').toBlob(blob => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }, 'image/png');
+});
+showDemo();
+</script>
+</body>
+</html>
