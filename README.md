@@ -1,6 +1,6 @@
 # Project Graveyard
 
-[Try Project Graveyard](https://sharpermetrics-wq.github.io/project-graveyard/)
+[Try Project Graveyard](https://cj-builds-ai.github.io/project-graveyard/)
 
 Every abandoned repo deserves a headstone. Type a GitHub username and get a cemetery of the side projects that never made it, with causes of death.
 
